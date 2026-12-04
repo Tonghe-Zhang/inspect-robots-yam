@@ -18,6 +18,7 @@ EXPECTED_API = {
     "YamConfig",
     "build",
     "gr00t_policy",
+    "omni_policy",
     "pack",
     "run_preflight",
     "split",

@@ -5,6 +5,7 @@ Registers three Inspect Robots components via entry points:
 * embodiment ``yam_arms`` — :class:`~inspect_robots_yam.embodiment.YAMEmbodiment`
 * policy ``molmoact2`` — :class:`~inspect_robots_yam.policy.MolmoAct2Policy`
 * policy ``gr00t`` — :func:`~inspect_robots_yam.policy.gr00t_policy`
+* policy ``omni`` — :func:`~inspect_robots_yam.policy.omni_policy` (pipelined)
 
 so ``inspect-robots run --task <task> --policy molmoact2
 --embodiment yam_arms`` works once this package is installed. Use
@@ -18,7 +19,7 @@ from inspect_robots_yam.config import ActServerConfig, MolmoActConfig, YamConfig
 from inspect_robots_yam.embodiment import YAMEmbodiment
 from inspect_robots_yam.operator import OperatorIO
 from inspect_robots_yam.packing import STATE_KEY, TOTAL_DIM, pack, split
-from inspect_robots_yam.policy import ActServerPolicy, MolmoAct2Policy, gr00t_policy
+from inspect_robots_yam.policy import ActServerPolicy, MolmoAct2Policy, gr00t_policy, omni_policy
 from inspect_robots_yam.preflight import build, run_preflight
 
 try:
@@ -41,6 +42,7 @@ __all__ = [
     "YamConfig",
     "build",
     "gr00t_policy",
+    "omni_policy",
     "pack",
     "run_preflight",
     "split",

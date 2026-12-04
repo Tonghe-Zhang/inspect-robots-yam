@@ -90,6 +90,34 @@ huggingface-cli download allenai/MolmoAct2-BimanualYAM
 python examples/yam/host_server_yam.py          # serves /act on :8202
 ```
 
+### Serving Omni (pipelined)
+
+Omni's `/act` server ships as a Docker image. Its chunk for an observation
+targets that observation + 5 ... + 9 control ticks (30 Hz), so the client can
+overlap inference with execution: the `omni` policy entry returns the chunk the
+server built from the previous observation and posts the current one in the
+background, so the next chunk is computed while this one plays. The first call
+of an episode returns `action_horizon` rows holding the measured pose. The
+image has one fixed serving configuration and takes no arguments; publish it on
+loopback:
+
+```bash
+docker run --gpus all -p 127.0.0.1:8000:8000 omni-yam:robocurve-<tag>
+```
+
+```bash
+inspect-robots "pick up the ball and put it in the tray" \
+    --policy omni --embodiment yam_arms
+```
+
+The entry defaults to `http://127.0.0.1:8000`, 1280×720 cameras (the server
+crops the top camera to 960×540 and halves the wrists to 640×360), a 5-row
+horizon and `pipelined=true`. Keep pipelining on with this server: its chunks
+are built for their observation + 5 ticks, so a blocking client would play every
+chunk about 5 ticks early. `pipelined` is an `ActServerConfig` field, so any
+`/act` policy whose server answers each observation with a look-ahead chunk can
+set it.
+
 ### Serving a GR00T fine-tune
 
 Run the shim from an [Isaac-GR00T](https://github.com/NVIDIA/Isaac-GR00T)

@@ -750,6 +750,13 @@ class ActServerConfig(_FromKwargs):
         "python examples/yam/host_server_yam.py (docs: "
         "https://github.com/robocurve/inspect-robots-yam#install-on-the-robotgpu-machine)"
     )
+    # Overlap inference with execution: act() returns the chunk the server built
+    # from the previous observation and posts this observation in the background,
+    # so the next chunk is computed while this one plays. For servers whose chunk
+    # for observation t targets t + lookahead (e.g. Omni, whose rows land at
+    # t + 5 ... t + 9). The first call of an episode returns ``action_horizon``
+    # rows holding the measured pose. Off: the classic blocking request.
+    pipelined: bool = False
 
     @property
     def url(self) -> str:

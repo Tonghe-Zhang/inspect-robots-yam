@@ -303,3 +303,122 @@ def test_act_names_the_camera_that_dropped_a_frame() -> None:
     )
     with pytest.raises(ValueError, match="camera 'left_cam' has no frame"):
         pol.act(obs)
+
+
+# ── pipelined /act (omni) ────────────────────────────────────────────────────
+
+
+def _numbered_post():
+    """A transport answering request k with a chunk whose every value is k."""
+    calls: list[dict[str, Any]] = []
+
+    def _post(url: str, payload: Any, timeout_s: float):
+        calls.append(dict(payload))
+        k = float(len(calls))
+        return {"actions": np.full((5, 14), k), "dt_ms": 1000.0 / 30.0}
+
+    return _post, calls
+
+
+def _state_obs(value: float) -> Observation:
+    img = np.zeros((4, 4, 3), dtype=np.uint8)
+    return Observation(
+        images={"top_cam": img, "left_cam": img, "right_cam": img},
+        state={"joint_pos": np.full(14, value)},
+    )
+
+
+def _pipelined(post: Any, **flat: Any) -> ActServerPolicy:
+    return ActServerPolicy(
+        ActServerConfig(cam_height=4, cam_width=4, action_horizon=5, pipelined=True, **flat),
+        post_fn=post,
+    )
+
+
+def test_pipelined_first_call_holds_pose_then_returns_previous_observations_chunk() -> None:
+    post, calls = _numbered_post()
+    pol = _pipelined(post)
+    pol.reset(Scene(id="s", instruction="pick"))
+
+    first = pol.act(_state_obs(0.5))
+    assert len(first.actions) == 5
+    assert all(np.allclose(a.data, 0.5) for a in first.actions)  # holds the measured pose
+    assert first.control_hz is None
+
+    second = pol.act(_state_obs(0.7))
+    assert all(np.allclose(a.data, 1.0) for a in second.actions)  # answer to request 1 (obs 0.5)
+    assert second.control_hz == pytest.approx(30.0)
+    third = pol.act(_state_obs(0.9))
+    assert all(np.allclose(a.data, 2.0) for a in third.actions)  # answer to request 2 (obs 0.7)
+
+    assert pol._pending is not None
+    pol._pending.result(timeout=5)  # let request 3 land before shutdown cancels anything
+    pol.close()
+    assert [float(c["state"][0]) for c in calls] == pytest.approx([0.5, 0.7, 0.9])
+    assert all(c["instruction"] == "pick" for c in calls)
+    assert pol.num_inferences == 3
+
+
+def test_pipelined_reset_discards_the_in_flight_request() -> None:
+    post, calls = _numbered_post()
+    pol = _pipelined(post)
+    pol.reset(Scene(id="s", instruction="a"))
+    pol.act(_state_obs(0.1))
+    pol.reset(Scene(id="s", instruction="b"))
+    fresh = pol.act(_state_obs(0.2))
+    assert all(np.allclose(a.data, 0.2) for a in fresh.actions)  # a new episode holds again
+    assert pol._pending is not None
+    pol._pending.result(timeout=5)
+    pol.close()
+    pol.close()  # idempotent
+    assert [c["instruction"] for c in calls] == ["a", "b"]
+
+
+def test_pipelined_surfaces_a_failed_background_request_on_the_next_call() -> None:
+    def _boom(url: str, payload: Any, timeout_s: float):
+        raise RuntimeError("server down")
+
+    pol = _pipelined(_boom)
+    pol.reset(Scene(id="s", instruction="x"))
+    pol.act(_state_obs(0.0))
+    with pytest.raises(RuntimeError, match="server down"):
+        pol.act(_state_obs(0.0))
+    pol.reset(Scene(id="s", instruction="x"))  # a failed in-flight request is dropped quietly
+    pol.close()
+
+
+def test_pipelined_validates_the_previous_response() -> None:
+    def _bad(url: str, payload: Any, timeout_s: float):
+        return {"actions": np.zeros((3, 7))}
+
+    pol = _pipelined(_bad)
+    pol.reset(Scene(id="s", instruction="x"))
+    pol.act(_state_obs(0.0))
+    with pytest.raises(ValueError, match="expected"):
+        pol.act(_state_obs(0.0))
+    pol.close()
+
+
+def test_omni_policy_defaults_and_overrides() -> None:
+    from inspect_robots_yam.policy import omni_policy
+
+    pol = omni_policy()
+    cfg = pol._cfg
+    assert pol.info.name == "omni"
+    assert cfg.server_url == "http://127.0.0.1:8000"
+    assert (cfg.cam_height, cfg.cam_width) == (720, 1280)
+    assert cfg.pipelined is True
+    assert pol.config.action_horizon == 5
+    assert "docker run" in pol.remedy and "127.0.0.1:8000:8000" in pol.remedy
+    assert omni_policy(pipelined=False)._cfg.pipelined is False
+    assert omni_policy(ActServerConfig()).info.name == "molmoact2"
+
+
+def test_blocking_mode_is_unchanged_by_default() -> None:
+    post, calls = _numbered_post()
+    pol = ActServerPolicy(ActServerConfig(cam_height=4, cam_width=4), post_fn=post)
+    pol.reset(Scene(id="s", instruction="pick"))
+    chunk = pol.act(_state_obs(0.3))
+    assert all(np.allclose(a.data, 1.0) for a in chunk.actions)  # this observation's own answer
+    assert len(calls) == 1
+    pol.close()  # no executor in blocking mode

@@ -15,8 +15,10 @@ pragma'd default that only runs on hardware.
 
 from __future__ import annotations
 
+import contextlib
 import time
 from collections.abc import Callable, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any, ClassVar
 
 import numpy as np
@@ -60,6 +62,8 @@ class ActServerPolicy:
     ) -> None:
         self._cfg = config if config is not None else ActServerConfig.from_kwargs(**flat)
         self._post_fn: PostFn = post_fn if post_fn is not None else _default_post
+        self._executor: ThreadPoolExecutor | None = None
+        self._pending: Future[Mapping[str, Any]] | None = None
         self._instruction: str | None = None
         self.num_inferences = 0
         self.info = PolicyInfo(
@@ -97,11 +101,60 @@ class ActServerPolicy:
 
     def reset(self, scene: Scene) -> None:
         """Stash the scene's instruction (fed to the VLA verbatim)."""
+        self._drop_pending()
         self._instruction = scene.instruction
         self.num_inferences = 0
 
     def act(self, observation: Observation) -> ActionChunk:
         """Query the ``/act`` server and return the predicted action chunk."""
+        payload = self._payload(observation)
+        if self._cfg.pipelined:
+            return self._act_pipelined(payload)
+        t0 = time.perf_counter()
+        resp = self._post_fn(self._cfg.url, payload, self._cfg.timeout_s)
+        return self._chunk(resp, time.perf_counter() - t0)
+
+    def close(self) -> None:
+        """Release the pipelined request thread (idempotent)."""
+        self._drop_pending()
+        if self._executor is not None:
+            self._executor.shutdown(wait=True)
+            self._executor = None
+
+    def _act_pipelined(self, payload: Mapping[str, Any]) -> ActionChunk:
+        """Return the chunk built from the previous observation; post this one in the background.
+
+        Request k carries observation k and is answered while chunk k - 1 plays,
+        so execution never waits on inference unless inference outlasts a chunk.
+        The episode's first call has no earlier request: it returns
+        ``action_horizon`` rows holding the measured pose.
+        """
+        t0 = time.perf_counter()
+        pending, self._pending = self._pending, None
+        resp = None if pending is None else pending.result(timeout=self._cfg.timeout_s)
+        waited = time.perf_counter() - t0
+        if self._executor is None:
+            self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="act-pipeline")
+        self._pending = self._executor.submit(
+            self._post_fn, self._cfg.url, payload, self._cfg.timeout_s
+        )
+        if resp is not None:
+            return self._chunk(resp, waited)
+        hold = np.tile(
+            np.asarray(payload["state"], dtype=np.float64), (max(1, self._cfg.action_horizon), 1)
+        )
+        self.num_inferences += 1
+        return ActionChunk(actions=[Action(data=row.copy()) for row in hold], control_hz=None)
+
+    def _drop_pending(self) -> None:
+        """Finish and discard an in-flight pipelined request (never leaks into the next episode)."""
+        pending, self._pending = self._pending, None
+        if pending is not None:
+            pending.cancel()
+            with contextlib.suppress(Exception):
+                pending.result(timeout=self._cfg.timeout_s)
+
+    def _payload(self, observation: Observation) -> dict[str, Any]:
         cfg = self._cfg
         try:
             images = {cam: observation.images[cam] for cam in cfg.camera_order}
@@ -121,17 +174,14 @@ class ActServerPolicy:
             raise ValueError(f"observation missing state key {cfg.state_key!r}")
         state = packing.validate_dim(observation.state[cfg.state_key]).astype(np.float32)
 
-        payload: dict[str, Any] = {
+        return {
             **images,
             "instruction": self._instruction or "",
             "state": state,
             "num_steps": cfg.num_steps,
         }
 
-        t0 = time.perf_counter()
-        resp = self._post_fn(cfg.url, payload, cfg.timeout_s)
-        elapsed = time.perf_counter() - t0
-
+    def _chunk(self, resp: Mapping[str, Any], elapsed: float) -> ActionChunk:
         if "actions" not in resp:
             raise ValueError("/act response missing 'actions'")
         actions = np.asarray(resp["actions"], dtype=np.float64)
@@ -198,4 +248,41 @@ def gr00t_policy(
     """
     if config is None:
         config = ActServerConfig.from_kwargs(**{**GR00T_DEFAULTS, **flat})
+    return ActServerPolicy(config, post_fn=post_fn)
+
+
+OMNI_DEFAULTS: Mapping[str, Any] = {
+    "name": "omni",
+    "server_url": "http://127.0.0.1:8000",
+    # Omni's /act server returns 5-row chunks of absolute joint targets at
+    # 30 Hz (dt_ms 33.3), each built for its observation + 5 ... + 9 ticks.
+    "action_horizon": 5,
+    # The server's camera profile renders every camera at 1280x720, then crops
+    # the top camera to 960x540 and halves the wrists to 640x360.
+    "cam_height": 720,
+    "cam_width": 1280,
+    # Run inference for observation t while the chunk built from t - 5 plays.
+    # The Omni server answers each request with the chunk for that observation
+    # (its only mode), so it needs a pipelined client.
+    "pipelined": True,
+    "remedy": (
+        "start the Omni /act server: docker run --gpus all -p 127.0.0.1:8000:8000 "
+        "omni-yam:robocurve-<tag>"
+    ),
+}
+
+
+def omni_policy(
+    config: ActServerConfig | None = None,
+    *,
+    post_fn: PostFn | None = None,
+    **flat: Any,
+) -> ActServerPolicy:
+    """Registry factory for the ``omni`` policy: the /act client with Omni defaults, pipelined.
+
+    Same wire protocol and 14-D contract as ``molmoact2``; explicit ``flat``
+    kwargs override the defaults, and an explicit ``config`` wins outright.
+    """
+    if config is None:
+        config = ActServerConfig.from_kwargs(**{**OMNI_DEFAULTS, **flat})
     return ActServerPolicy(config, post_fn=post_fn)
