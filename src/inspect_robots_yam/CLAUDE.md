@@ -41,10 +41,10 @@ The package is `mypy --strict` clean, ships `py.typed`, and is 100%-covered.
   arguments, so queue configuration, draining, conversion, and teardown are all
   tested against fakes and only the `import cv2` itself is pragma'd.
 - **RealSense capture stays isolated:** `realsense_capture="process"` lazily
-  starts one daemon spawn child for all serial-configured cameras. The child
-  unregisters parent-created shared-memory names from its resource tracker; the
-  parent unlinks them immediately after the ready handshake, while both
-  mappings remain usable. Pipe EOF and the stop event end the drain loop.
+  starts one daemon spawn child for all serial-configured cameras. The parent
+  unlinks shared-memory names immediately after the ready handshake, while both
+  mappings remain usable. Spawned children share the parent resource tracker
+  and must not unregister its entries; Python 3.13+ attaches with `track=False`. Pipe EOF and the stop event end the drain loop.
   Parent close escalates from join to terminate to kill. Shared-memory NumPy
   views are per-read copies and must be discarded before close. Keep
   `realsense_capture="inline"` behaviorally equivalent as the debugging escape
