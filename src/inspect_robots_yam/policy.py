@@ -23,7 +23,7 @@ from typing import Any, ClassVar
 import numpy as np
 from inspect_robots.policy import PolicyConfig, PolicyInfo
 from inspect_robots.scene import Scene
-from inspect_robots.types import Action, ActionChunk, Observation
+from inspect_robots.types import DONE, Action, ActionChunk, Observation, Termination
 
 from inspect_robots_yam import packing
 from inspect_robots_yam.config import ActServerConfig, action_box, observation_space
@@ -35,6 +35,10 @@ PostFn = Callable[[str, Mapping[str, Any], float], Mapping[str, Any]]
 def _default_post(  # pragma: no cover - real network transport, only vs a live server
     url: str, payload: Mapping[str, Any], timeout_s: float
 ) -> Mapping[str, Any]:
+    if url.startswith(("ws://", "wss://")):
+        from inspect_robots_yam.streaming_transport import streaming_post
+
+        return streaming_post(url, payload, timeout_s)
     import json_numpy
     import requests
 
@@ -81,6 +85,7 @@ class ActServerPolicy:
             # Intentionally None: advertising a rate would trip a (harmless) compat
             # control_rate warning. The trained rate rides on the returned chunk.
             control_hz=None,
+            terminal_actions=frozenset({DONE}) if self._cfg.name == "omni" else frozenset(),
         )
         self.config = PolicyConfig(action_horizon=self._cfg.action_horizon)
 
@@ -204,6 +209,18 @@ class ActServerPolicy:
         }
 
     def _chunk(self, resp: Mapping[str, Any], elapsed: float) -> ActionChunk:
+        terminal = (
+            Termination(DONE, str(resp.get("text", "")))
+            if self._cfg.name == "omni" and resp.get("task_done") is True
+            else None
+        )
+        if terminal is not None and len(resp.get("actions", [])) == 0:
+            self.num_inferences += 1
+            return ActionChunk(
+                actions=[],
+                terminal=terminal,
+                inference_latency_s=elapsed,
+            )
         if "actions" not in resp:
             raise ValueError("/act response missing 'actions'")
         actions = np.asarray(resp["actions"], dtype=np.float64)
@@ -225,6 +242,7 @@ class ActServerPolicy:
         return ActionChunk(
             actions=[Action(data=row.copy()) for row in actions],
             control_hz=chunk_hz,
+            terminal=terminal,
             inference_latency_s=elapsed,
         )
 

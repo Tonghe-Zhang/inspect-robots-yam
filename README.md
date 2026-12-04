@@ -1065,3 +1065,39 @@ If you use Inspect Robots YAM in your research, please cite it:
 ## License
 
 [MIT](LICENSE)
+
+### Omni streaming endpoint (optional)
+
+The Omni client accepts a `ws://` or `wss://` `server_url` as well as the
+original HTTP `/act` server. This adapter requires an editable deploy-anything
+checkout with its `serve,sim` extras installed into the client environment.
+It uses that checkout's protocol, camera preprocessing, FK and virtual-leader
+IK; no model weights are loaded on the client.
+
+Set `OMNI_TOKEN_FILE` to a private file containing the access token, and set
+`server_url` under `[policy.args]` to the streaming endpoint. Authenticated
+connections require `wss://`. Keep endpoint credentials outside this repository.
+The adapter expects 1280×720 RGB capture for all three cameras, crops the top
+view to 960×540 at (160,180), and downsamples wrists to 640×360. It requires the
+five-step, 20D measured-anchor EEF protocol. Joint playback remains local.
+Every reset opens a new server episode, even with an identical instruction.
+Text turns reuse the same observation before requesting their following action.
+The adapter uses text temperature 0.1/top-k 10 and action temperature 0.6/top-k 25.
+
+Switch transports using `-P server_url=...`; playback selection is independent:
+
+```bash
+# Existing local HTTP model server (must already be running).
+inspect-robots-omni run --instruction "Pick up the cup" --policy omni --embodiment yam_arms \
+  -P server_url=http://127.0.0.1:8000
+
+# Remote streaming model; use your endpoint and private token file.
+export OMNI_TOKEN_FILE=/path/to/private/token-file
+inspect-robots-omni run --instruction "Pick up the cup" --policy omni --embodiment yam_arms \
+  -P server_url=wss://your-streaming-endpoint/
+```
+
+Both use your configured rig mapping and default linear playback. Use
+`--playback async` for the original pipelined controller or `--playback sync`
+for synchronous control. The local HTTP transport does not require
+deploy-anything; only the optional streaming transport imports it.

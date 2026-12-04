@@ -187,9 +187,38 @@ def test_core_chunk_tap_preserves_submission_step():
     records = []
     tap = _ChunkTap(policy, records)
     tap.t = 7
-    manager = LinearActionManager(np.tile([-10., 10.], (14, 1)))
+    manager = LinearActionManager(np.tile([-10.0, 10.0], (14, 1)))
     manager._request(tap, None)
     tap.t = 99
     assert manager.pending.result(timeout=2) is chunk
     manager.close()
     assert records[0].t == 7
+
+
+def test_done_drains_queued_chunk():
+    from inspect_robots.types import DONE, Termination
+
+    clock = Clock()
+    m = LinearActionManager(np.tile([-10.0, 10.0], (14, 1)), clock=clock)
+    obs = Observation(state={"joint_pos": np.zeros(14)})
+
+    def request(policy, observation):
+        if m.terminal is None:
+            m.pending = Future()
+
+    m._request = request
+    m.next_action(None, obs, 0, {})
+    m.pending.set_result(
+        ActionChunk(actions=[Action(data=np.full(14, i * 0.01)) for i in range(5)], control_hz=30)
+    )
+    m.next_action(None, obs, 1, {})
+    clock.now = 1.0
+    m.next_action(None, obs, 2, {})
+    start = m.playback.segment[2]
+    terminal = Termination(DONE, "finished")
+    m.pending.set_result(ActionChunk(actions=[], terminal=terminal))
+    clock.now = start + 2 / 30
+    assert isinstance(m.next_action(None, obs, 3, {}), Action)
+    clock.now = start + 6 / 30
+    assert m.next_action(None, obs, 4, {}) == terminal
+    m.close()

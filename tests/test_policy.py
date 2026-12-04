@@ -484,3 +484,27 @@ def test_reset_refuses_to_overlap_unfinished_request() -> None:
     assert pol._pending is pending
     pending.set_result({})
     pol.close()
+
+
+@pytest.mark.parametrize(
+    "url,expected",
+    [
+        ("http://127.0.0.1:8000", "http://127.0.0.1:8000/act"),
+        ("https://example.test/", "https://example.test/act"),
+        ("wss://example.test/", "wss://example.test/"),
+    ],
+)
+def test_http_and_streaming_url_compatibility(url, expected):
+    assert ActServerConfig(server_url=url).url == expected
+
+
+@pytest.mark.parametrize("with_actions", [False, True])
+def test_omni_done_preserves_final_actions(with_actions):
+    from inspect_robots.types import DONE
+
+    from inspect_robots_yam.policy import omni_policy
+
+    rows = np.zeros((5, 14)) if with_actions else []
+    chunk = omni_policy()._chunk({"actions": rows, "task_done": True, "dt_ms": 1000 / 30}, 0.1)
+    assert chunk.terminal.kind == DONE
+    assert len(chunk.actions) == (5 if with_actions else 0)

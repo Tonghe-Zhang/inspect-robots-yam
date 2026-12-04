@@ -761,6 +761,8 @@ class ActServerConfig(_FromKwargs):
     @property
     def url(self) -> str:
         """Join the server and endpoint with exactly one separating slash."""
+        if self.server_url.startswith(("ws://", "wss://")):
+            return self.server_url
         return self.server_url.rstrip("/") + "/" + self.endpoint.lstrip("/")
 
 

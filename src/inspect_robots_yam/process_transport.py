@@ -30,6 +30,10 @@ def _post_shared(
         for key, shape, dtype, offset in arrays:
             payload[key] = np.ndarray(shape, dtype=np.dtype(dtype), buffer=shm.buf, offset=offset)
         # The parent never overwrites the buffer until this request completes.
+        if url.startswith(("ws://", "wss://")):
+            from inspect_robots_yam.streaming_transport import streaming_post
+
+            return streaming_post(url, payload, timeout)
         encoded = json_numpy.dumps(payload)
         response = _session.post(url, data=encoded, timeout=timeout)
         response.raise_for_status()

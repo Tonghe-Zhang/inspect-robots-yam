@@ -26,6 +26,7 @@ class LinearActionManager:
         self.pending: Future[Any] | None = None
         self.playback: Any = None
         self.identity = 0
+        self.completed_identity = 0
         self.terminal: Any = None
         self.terminal_id: int | None = None
 
@@ -39,6 +40,7 @@ class LinearActionManager:
         self.pending = None
         self.playback = None
         self.identity = 0
+        self.completed_identity = 0
         self.terminal = None
         self.terminal_id = None
 
@@ -69,22 +71,27 @@ class LinearActionManager:
                 raise ValueError("Linear Omni playback requires 30 Hz action knots")
             self.terminal = chunk.terminal
             if not chunk.actions:
-                if self.terminal is not None:
-                    return self.terminal
-                raise ValueError("Empty action chunk")
-            targets = np.asarray([a.data for a in chunk.actions], dtype=float)
-            self.identity += 1
-            self.playback.enqueue(self.identity, targets, now)
-            if self.terminal is not None:
+                if self.terminal is None:
+                    raise ValueError("Empty action chunk")
                 self.terminal_id = self.identity
+            else:
+                targets = np.asarray([a.data for a in chunk.actions], dtype=float)
+                self.identity += 1
+                self.playback.enqueue(self.identity, targets, now)
+                if self.terminal is not None:
+                    self.terminal_id = self.identity
             store.setdefault("_controller_inferences", []).append(
                 (chunk.inference_latency_s, len(chunk.actions))
             )
+        if self.terminal is not None and self.completed_identity >= self.terminal_id:
+            return self.terminal
         command = self.playback.sample(now)
         while self.playback.events:
             identity, row, count, _ = self.playback.events.popleft()
-            if row == count and identity == self.terminal_id:
-                return self.terminal
+            if row == count:
+                self.completed_identity = max(self.completed_identity, identity)
+                if identity == self.terminal_id:
+                    return self.terminal
             if row == 0:
                 # This observation precedes the command at the chunk boundary,
                 # just as in deploy-anything's capture-before-execution path.
