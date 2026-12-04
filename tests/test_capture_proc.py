@@ -119,11 +119,16 @@ def _record_unregisters(
 ) -> list[tuple[str, str]]:
     """Record child unregister calls without mutating this process's tracker."""
     unregisters: list[tuple[str, str]] = []
-    monkeypatch.setattr(
-        resource_tracker,
-        "unregister",
-        lambda name, kind: unregisters.append((name, kind)),
-    )
+    original_unregister = resource_tracker.unregister
+
+    def record_shared_memory(name: str, kind: str) -> None:
+        if kind == "shared_memory":
+            unregisters.append((name, kind))
+        else:
+            # Process-pool semaphore finalizers may run during these tests.
+            original_unregister(name, kind)
+
+    monkeypatch.setattr(resource_tracker, "unregister", record_shared_memory)
     return unregisters
 
 
@@ -282,11 +287,16 @@ def test_attach_keeps_parent_registration_on_python_without_track(
     monkeypatch.setattr(
         capture_proc.shared_memory, "SharedMemory", lambda **_kwargs: FakeSharedMemory()
     )
-    monkeypatch.setattr(
-        resource_tracker,
-        "unregister",
-        lambda name, kind: unregisters.append((name, kind)),
-    )
+    original_unregister = resource_tracker.unregister
+
+    def record_shared_memory(name: str, kind: str) -> None:
+        if kind == "shared_memory":
+            unregisters.append((name, kind))
+        else:
+            # Process-pool semaphore finalizers may run during these tests.
+            original_unregister(name, kind)
+
+    monkeypatch.setattr(resource_tracker, "unregister", record_shared_memory)
 
     attached = _attach_frame_slot(_FrameSlotSpec("slot", 4, 3))
 
@@ -1214,3 +1224,75 @@ def test_spawned_attachment_and_parent_unlink_have_no_tracker_errors(tmp_path) -
     )
     assert result.returncode == 0, result.stderr
     assert result.stderr == "", result.stderr
+
+
+def test_read_frame_reuses_only_unchanged_publication(monkeypatch):
+    """No payload copy for the same sequence; every new publication is copied."""
+    shm, spec = _create_frame_slot(4, 3)
+    try:
+
+        def publish(value):
+            _write_frame(
+                shm,
+                spec,
+                colour=np.full((3, 4, 3), value, np.uint8),
+                depth=np.full((3, 4), value, np.uint16),
+                intrinsics=np.eye(3, dtype=np.float32),
+                depth_scale=0.001,
+                published_s=float(value),
+                generation=1,
+            )
+
+        publish(1)
+        first = _read_frame(shm, spec)
+        original = capture_proc._copy_payload
+        calls = []
+
+        def copied(*args):
+            calls.append(1)
+            return original(*args)
+
+        monkeypatch.setattr(capture_proc, "_copy_payload", copied)
+        assert _read_frame(shm, spec, previous=first) is first
+        assert not calls
+        publish(2)
+        second = _read_frame(shm, spec, previous=first)
+        assert len(calls) == 1 and second.colour[0, 0, 0] == 2
+        assert first.colour[0, 0, 0] == 1
+    finally:
+        shm.close()
+        shm.unlink()
+
+
+def test_process_reader_reuses_rgb_without_same_size_resize(monkeypatch):
+    """Repeated control ticks retain immutable RGB until the camera publishes again."""
+    from types import SimpleNamespace
+
+    snapshot = capture_proc._FrameSnapshot(
+        colour=np.ones((3, 4, 3), np.uint8),
+        depth=np.ones((3, 4), np.uint16),
+        intrinsics=np.eye(3, dtype=np.float32),
+        depth_scale=0.001,
+        published_s=1.0,
+        generation=1,
+    )
+    reader = _ProcessRealsenseCameraReader(
+        {"top_cam": "fake"},
+        transport=SimpleNamespace(is_open=True),
+        cv2_module=SimpleNamespace(resize=lambda *args: pytest.fail("unnecessary resize")),
+    )
+    monkeypatch.setattr(reader, "_latest", lambda name: snapshot)
+    cfg = YamConfig(cam_width=4, cam_height=3)
+    first = reader(cfg)["top_cam"]
+    assert reader(cfg)["top_cam"] is first
+    assert not first.flags.writeable
+    snapshot = capture_proc._FrameSnapshot(
+        colour=np.full((3, 4, 3), 2, np.uint8),
+        depth=np.ones((3, 4), np.uint16),
+        intrinsics=np.eye(3, dtype=np.float32),
+        depth_scale=0.001,
+        published_s=2.0,
+        generation=1,
+    )
+    assert reader(cfg)["top_cam"][0, 0, 0] == 2
+    assert first[0, 0, 0] == 1

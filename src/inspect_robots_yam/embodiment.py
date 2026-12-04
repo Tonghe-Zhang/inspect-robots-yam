@@ -1163,6 +1163,7 @@ class _ProcessRealsenseCameraReader:
         self._clock = clock
         self._generation = 0
         self._closed = False
+        self._image_cache: dict[str, tuple[Any, Any]] = {}
 
     def __call__(self, cfg: YamConfig) -> ImageMap:
         """Return the newest RGB frame from every isolated camera."""
@@ -1172,8 +1173,18 @@ class _ProcessRealsenseCameraReader:
         images: dict[str, npt.NDArray[np.uint8]] = {}
         for name in self._serials:
             snapshot = self._latest(name)
-            resized = cv2.resize(snapshot.colour, (cfg.cam_width, cfg.cam_height))
-            images[name] = np.asarray(resized).astype(np.uint8)
+            key = (snapshot.generation, snapshot.published_s, cfg.cam_width, cfg.cam_height)
+            cached = self._image_cache.get(name)
+            if cached is None or cached[0] != key:
+                if snapshot.colour.shape[:2] == (cfg.cam_height, cfg.cam_width):
+                    image = snapshot.colour
+                else:
+                    image = np.asarray(
+                        cv2.resize(snapshot.colour, (cfg.cam_width, cfg.cam_height)), dtype=np.uint8
+                    )
+                image.setflags(write=False)
+                self._image_cache[name] = (key, image)
+            images[name] = self._image_cache[name][1]
         return images
 
     def extra(self, cfg: YamConfig) -> dict[str, Any]:
@@ -1206,6 +1217,7 @@ class _ProcessRealsenseCameraReader:
         self._closed = True
         self._generation += 1
         self._capture.close()
+        self._image_cache.clear()
 
     def _ensure_open(self) -> None:
         """Spawn the capture child on first use or after a prior close."""

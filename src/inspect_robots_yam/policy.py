@@ -65,6 +65,7 @@ class ActServerPolicy:
         self._pending: Future[Mapping[str, Any]] | None = None
         self._instruction: str | None = None
         self._server_reset_pending = True
+        self._playback_reset: Callable[[], None] | None = None
         self.num_inferences = 0
         self.info = PolicyInfo(
             name=self._cfg.name,
@@ -101,6 +102,8 @@ class ActServerPolicy:
 
     def reset(self, scene: Scene) -> None:
         """Discard old actions and reset Omni server history on the next observation."""
+        if self._playback_reset is not None:
+            self._playback_reset()
         self._drop_pending()
         self._server_reset_pending = True
         self._instruction = scene.instruction
@@ -117,6 +120,8 @@ class ActServerPolicy:
 
     def close(self) -> None:
         """Release the pipelined request thread (idempotent)."""
+        if self._playback_reset is not None:
+            self._playback_reset()
         self._drop_pending()
         if self._executor is not None:
             self._executor.shutdown(wait=True)

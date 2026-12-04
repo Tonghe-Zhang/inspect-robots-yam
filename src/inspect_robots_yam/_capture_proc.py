@@ -91,6 +91,7 @@ class _FrameSnapshot:
     depth_scale: float
     published_s: float
     generation: int
+    sequence: int = 0
 
 
 @dataclass(frozen=True)
@@ -147,6 +148,7 @@ class _CaptureProcess:
         self._conn: Any | None = None
         self._stop_event: Any | None = None
         self._slots: dict[str, tuple[shared_memory.SharedMemory, _FrameSlotSpec]] = {}
+        self._snapshots: dict[str, _FrameSnapshot] = {}
 
     @property
     def is_alive(self) -> bool:
@@ -246,7 +248,10 @@ class _CaptureProcess:
     def read(self, name: str) -> _FrameSnapshot | None:
         """Read one coherent copied snapshot from an open camera slot."""
         shm, spec = self._slots[name]
-        return _read_frame(shm, spec)
+        snapshot = _read_frame(shm, spec, previous=self._snapshots.get(name))
+        if snapshot is not None:
+            self._snapshots[name] = snapshot
+        return snapshot
 
     def close(self) -> None:
         """Cooperatively stop, then terminate and kill an unresponsive child."""
@@ -270,6 +275,7 @@ class _CaptureProcess:
         self._conn = None
         self._stop_event = None
         self._slots = {}
+        self._snapshots.clear()
 
 
 def _import_rs() -> Any:  # pragma: no cover - real child hardware import
@@ -584,6 +590,7 @@ def _read_frame(
     spec: _FrameSlotSpec,
     *,
     retries: int = SEQLOCK_READ_RETRIES,
+    previous: _FrameSnapshot | None = None,
 ) -> _FrameSnapshot | None:
     """Copy a coherent publication, or return ``None`` after bounded retries."""
     buffer = _buffer(shm)
@@ -591,6 +598,12 @@ def _read_frame(
         sequence, published_s, generation, depth_scale = _HEADER.unpack_from(buffer)
         if sequence == 0 or sequence % 2:
             continue
+        if (
+            previous is not None
+            and previous.sequence == sequence
+            and previous.generation == generation
+        ):
+            return previous
         colour, depth, intrinsics = _copy_payload(buffer, spec.layout)
         if _read_sequence(buffer) == sequence:
             del buffer
@@ -601,6 +614,7 @@ def _read_frame(
                 depth_scale=depth_scale,
                 published_s=published_s,
                 generation=generation,
+                sequence=sequence,
             )
     del buffer
     return None
