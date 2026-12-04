@@ -422,3 +422,65 @@ def test_blocking_mode_is_unchanged_by_default() -> None:
     assert all(np.allclose(a.data, 1.0) for a in chunk.actions)  # this observation's own answer
     assert len(calls) == 1
     pol.close()  # no executor in blocking mode
+
+
+@pytest.mark.parametrize("pipelined", [False, True])
+def test_omni_explicit_reset_for_same_prompt_episodes(pipelined: bool) -> None:
+    from inspect_robots_yam.policy import omni_policy
+
+    requests = []
+
+    def post(url, payload, timeout):
+        requests.append(dict(payload))
+        return {"actions": np.zeros((5, 14)), "dt_ms": 1000 / 30}
+
+    pol = omni_policy(post_fn=post, cam_width=4, cam_height=4, pipelined=pipelined)
+    for _ in range(2):
+        pol.reset(Scene(id="same", instruction="same prompt"))
+        pol.act(_obs())
+        pol.act(_obs())
+        if pol._pending is not None:
+            pol._pending.result(timeout=2)
+        pol._drop_pending()
+    pol.close()
+    assert [r["reset"] for r in requests] == [True, False, True, False]
+
+
+def test_omni_failed_first_request_retries_with_reset() -> None:
+    from inspect_robots_yam.policy import omni_policy
+
+    resets = []
+
+    def post(url, payload, timeout):
+        resets.append(payload["reset"])
+        if len(resets) == 1:
+            raise ConnectionError("disconnected")
+        return {"actions": np.zeros((5, 14))}
+
+    pol = omni_policy(post_fn=post, cam_width=4, cam_height=4, pipelined=False)
+    pol.reset(Scene(id="same", instruction="same"))
+    with pytest.raises(ConnectionError):
+        pol.act(_obs())
+    pol.act(_obs())
+    assert resets == [True, True]
+
+
+def test_reset_refuses_to_overlap_unfinished_request() -> None:
+    from concurrent.futures import Future
+
+    pol = _pipelined(lambda *args: {})
+    pending = Future()
+    pending.set_running_or_notify_cancel()
+    pol._pending = pending
+    # Immediate timeout without making a real network request.
+    from dataclasses import replace
+
+    pol._cfg = replace(pol._cfg, timeout_s=0.001)
+    with pytest.raises(TimeoutError):
+        pol.act(_obs())
+    assert pol._pending is pending
+    with pytest.raises(RuntimeError, match="old policy request"):
+        pol.reset(Scene(id="new", instruction="same"))
+    assert pol._pending is pending
+    pending.set_result({})
+    pol.close()

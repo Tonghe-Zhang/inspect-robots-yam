@@ -15,7 +15,6 @@ pragma'd default that only runs on hardware.
 
 from __future__ import annotations
 
-import contextlib
 import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -65,6 +64,7 @@ class ActServerPolicy:
         self._executor: ThreadPoolExecutor | None = None
         self._pending: Future[Mapping[str, Any]] | None = None
         self._instruction: str | None = None
+        self._server_reset_pending = True
         self.num_inferences = 0
         self.info = PolicyInfo(
             name=self._cfg.name,
@@ -100,8 +100,9 @@ class ActServerPolicy:
         return self._cfg.remedy
 
     def reset(self, scene: Scene) -> None:
-        """Stash the scene's instruction (fed to the VLA verbatim)."""
+        """Discard old actions and reset Omni server history on the next observation."""
         self._drop_pending()
+        self._server_reset_pending = True
         self._instruction = scene.instruction
         self.num_inferences = 0
 
@@ -111,7 +112,7 @@ class ActServerPolicy:
         if self._cfg.pipelined:
             return self._act_pipelined(payload)
         t0 = time.perf_counter()
-        resp = self._post_fn(self._cfg.url, payload, self._cfg.timeout_s)
+        resp = self._post_request(payload)
         return self._chunk(resp, time.perf_counter() - t0)
 
     def close(self) -> None:
@@ -130,14 +131,13 @@ class ActServerPolicy:
         ``action_horizon`` rows holding the measured pose.
         """
         t0 = time.perf_counter()
-        pending, self._pending = self._pending, None
+        pending = self._pending
         resp = None if pending is None else pending.result(timeout=self._cfg.timeout_s)
+        self._pending = None
         waited = time.perf_counter() - t0
         if self._executor is None:
             self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="act-pipeline")
-        self._pending = self._executor.submit(
-            self._post_fn, self._cfg.url, payload, self._cfg.timeout_s
-        )
+        self._pending = self._executor.submit(self._post_request, payload)
         if resp is not None:
             return self._chunk(resp, waited)
         hold = np.tile(
@@ -146,13 +146,30 @@ class ActServerPolicy:
         self.num_inferences += 1
         return ActionChunk(actions=[Action(data=row.copy()) for row in hold], control_hz=None)
 
+    def _post_request(self, payload: Mapping[str, Any]) -> Mapping[str, Any]:
+        """Reset Omni history before the first inference, including same-prompt runs."""
+        request = dict(payload)
+        if self._cfg.name == "omni":
+            request["reset"] = self._server_reset_pending
+        response = self._post_fn(self._cfg.url, request, self._cfg.timeout_s)
+        self._server_reset_pending = False
+        return response
+
     def _drop_pending(self) -> None:
         """Finish and discard an in-flight pipelined request (never leaks into the next episode)."""
-        pending, self._pending = self._pending, None
+        pending = self._pending
         if pending is not None:
             pending.cancel()
-            with contextlib.suppress(Exception):
+            try:
                 pending.result(timeout=self._cfg.timeout_s)
+            except TimeoutError:
+                if not pending.done():
+                    raise RuntimeError(
+                        "Cannot reset while an old policy request is still running"
+                    ) from None
+            except Exception:
+                pass  # Completed failures have no action to retain.
+            self._pending = None
 
     def _payload(self, observation: Observation) -> dict[str, Any]:
         cfg = self._cfg
