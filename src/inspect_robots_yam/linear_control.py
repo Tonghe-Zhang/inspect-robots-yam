@@ -29,6 +29,9 @@ class LinearActionManager:
         self.completed_identity = 0
         self.terminal: Any = None
         self.terminal_id: int | None = None
+        self.token_file: str | None = None
+        self.resume_file: Any = None
+        self.last_command: Any = None
 
     def close(self) -> None:
         """Drain requests before resetting server history or starting another trial."""
@@ -36,6 +39,10 @@ class LinearActionManager:
             # HTTP requests have the policy's bounded timeout. Do not allow an
             # old episode's reset/inference to overtake the new episode.
             self.executor.shutdown(wait=True, cancel_futures=True)
+        if self.resume_file is not None:
+            self.resume_file.unlink(missing_ok=True)
+        self.resume_file = None
+        self.last_command = None
         self.executor = None
         self.pending = None
         self.playback = None
@@ -56,13 +63,68 @@ class LinearActionManager:
             tap.__dict__.update(vars(policy))
         self.pending = self.executor.submit(tap.act, observation)
 
+    def _hold_for_recovery(self, reason: str) -> None:
+        import shlex
+        import sys
+        import uuid
+        from pathlib import Path
+
+        self.resume_file = Path(self.token_file).with_name(f"resume-{uuid.uuid4().hex}")
+        command = shlex.join(
+            [
+                sys.executable,
+                "-m",
+                "inspect_robots_yam.remote_credentials",
+                "--token-file",
+                self.token_file,
+                "--resume-file",
+                str(self.resume_file),
+            ]
+        )
+        print(
+            f"\nREMOTE PAUSED: {reason}. Holding the last command; no queued actions will play."
+            "\nEsc or /stop still ends the run. To renew and explicitly resume, "
+            f"run in another terminal:\n{command}",
+            flush=True,
+        )
+
     def next_action(self, policy: Any, observation: Any, t: int, store: dict[str, Any]) -> Any:
         """Return a sampled command without waiting on network/model inference."""
         now = self.clock()
+        if self.last_command is None:
+            self.last_command = np.asarray(observation.state["joint_pos"], dtype=float).copy()
+        if self.token_file:
+            from pathlib import Path
+
+            from inspect_robots_yam.remote_credentials import RemoteConnectionError, token_ready
+
+            if self.resume_file is None and not token_ready(Path(self.token_file)):
+                self._hold_for_recovery("Token missing or expiring")
+            if self.resume_file is None and self.pending is not None and self.pending.done():
+                error = self.pending.exception()
+                if isinstance(error, RemoteConnectionError):
+                    self._hold_for_recovery("Connection/authentication failure")
+            if self.resume_file is not None:
+                if (
+                    not self.resume_file.exists()
+                    or not token_ready(Path(self.token_file))
+                    or (self.pending is not None and not self.pending.done())
+                ):
+                    return Action(data=self.last_command.copy())
+                # Discard ALL old results, even a successful response arriving during pause.
+                self.pending = None
+                self.playback = None
+                self.identity = self.completed_identity = 0
+                self.terminal = self.terminal_id = None
+                self.resume_file.unlink()
+                self.resume_file = None
+                underlying = policy
+                while hasattr(underlying, "_policy"):
+                    underlying = underlying._policy
+                underlying._server_reset_pending = True
+                print("Remote resume: starting a fresh model episode.", flush=True)
         if self.playback is None:
-            self.playback = LinearChunkPlayback(
-                1 / 30, self.bounds, observation.state["joint_pos"], now
-            )
+            self.playback = LinearChunkPlayback(1 / 30, self.bounds, self.last_command, now)
             self._request(policy, observation)
         if self.pending is not None and self.pending.done():
             chunk = self.pending.result()  # Failed requests stop the normal rollout.
@@ -96,4 +158,5 @@ class LinearActionManager:
                 # This observation precedes the command at the chunk boundary,
                 # just as in deploy-anything's capture-before-execution path.
                 self._request(policy, observation)
+        self.last_command = np.asarray(command).copy()
         return Action(data=command)

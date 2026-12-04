@@ -118,7 +118,9 @@ class StreamingTransport:
         if msg["type"] != "server_hello" and msg["session_id"] != self.session_id:
             raise ValueError("Streaming session mismatch")
         if msg["type"] == "error":
-            raise RuntimeError(f"Streaming server: {msg['code']}: {msg['message']}")
+            from inspect_robots_yam.remote_credentials import RemoteConnectionError
+
+            raise RemoteConnectionError(f"Streaming server rejected request: {msg['code']}")
         return msg
 
     def _send(self, kind: str, **fields: Any) -> None:
@@ -272,8 +274,23 @@ class StreamingTransport:
                     else:
                         raise ValueError(f"Unexpected streaming event: {kind}")
             raise RuntimeError("Too many consecutive reasoning turns without an action")
-        except BaseException:
+        except (OSError, TimeoutError) as exc:
+            from inspect_robots_yam.remote_credentials import RemoteConnectionError
+
             self.close()
+            raise RemoteConnectionError(
+                "Remote connection failed; renew credentials to resume"
+            ) from exc
+        except Exception as exc:
+            from websockets.exceptions import WebSocketException
+
+            from inspect_robots_yam.remote_credentials import RemoteConnectionError
+
+            self.close()
+            if isinstance(exc, WebSocketException):
+                raise RemoteConnectionError(
+                    "Remote WebSocket disconnected or authentication failed"
+                ) from exc
             raise
 
 

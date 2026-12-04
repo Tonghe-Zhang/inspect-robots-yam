@@ -21,6 +21,23 @@ def run_eval(
     """Inject playback through core's public action_manager argument."""
     if getattr(getattr(policy, "_cfg", None), "name", None) != "omni":
         return evaluate(task, policy, embodiment, **kwargs)
+    if policy._cfg.server_url.startswith(("ws://", "wss://")):
+        import os
+        from pathlib import Path
+
+        from inspect_robots_yam.remote_credentials import prepare
+
+        if mode != "linear":
+            raise ValueError(
+                "Remote recovery requires linear playback; local HTTP supports all modes"
+            )
+        endpoint = prepare(
+            policy._cfg.server_url,
+            os.environ.get(
+                "OMNI_TOKEN_FILE", str(Path.home() / ".config/inspect-robots/funnel.key")
+            ),
+        )
+        policy._cfg = replace(policy._cfg, server_url=endpoint)
     policy._cfg = replace(policy._cfg, pipelined=(mode == "async"))
     if mode != "linear":
         return evaluate(task, policy, embodiment, **kwargs)
@@ -30,6 +47,10 @@ def run_eval(
     if cfg.settle_tolerance is not None:
         raise ValueError("Linear playback requires settling disabled")
     manager = LinearActionManager(np.column_stack((cfg.joint_low, cfg.joint_high)))
+    if policy._cfg.server_url.startswith("wss://"):
+        import os
+
+        manager.token_file = os.environ.get("OMNI_TOKEN_FILE")
     old_post = policy._post_fn
     transport = ProcessTransport() if old_post is _default_post else None
     if transport is not None:
@@ -62,10 +83,29 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--playback", choices=("linear", "async", "sync"), default="linear")
+    parser.add_argument("--remote", action="store_true")
+    parser.add_argument("--remote-url")
+    parser.add_argument("--token-file")
     parser.add_argument("--command-hz", type=float, default=200.0)
     opts, rest = parser.parse_known_args(sys.argv[1:] if argv is None else argv)
     if not math.isfinite(opts.command_hz) or opts.command_hz <= 30:
         parser.error("--command-hz must be finite and greater than 30")
+    if opts.remote:
+        import os
+        from pathlib import Path
+
+        from inspect_robots_yam.remote_credentials import prepare
+
+        if opts.playback != "linear":
+            parser.error("Remote credential recovery requires --playback linear")
+        endpoint = prepare(
+            opts.remote_url,
+            opts.token_file
+            or os.environ.get(
+                "OMNI_TOKEN_FILE", str(Path.home() / ".config/inspect-robots/funnel.key")
+            ),
+        )
+        rest += ["-P", f"server_url={endpoint}"]
     original = inspect_robots.eval
     # Core CLI has no action-manager flag. Scope this adapter to this invocation;
     # all argument parsing, guards, logging, readiness and grading stay in core.

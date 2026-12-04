@@ -1097,7 +1097,30 @@ inspect-robots-omni run --instruction "Pick up the cup" --policy omni --embodime
   -P server_url=wss://your-streaming-endpoint/
 ```
 
-Both use your configured rig mapping and default linear playback. Use
-`--playback async` for the original pipelined controller or `--playback sync`
-for synchronous control. The local HTTP transport does not require
+Both use your configured rig mapping and default linear playback. Local HTTP also
+supports `--playback async` and `--playback sync`. Remote streaming requires linear
+playback so credential failures can latch a command hold. The local HTTP transport does not require
 deploy-anything; only the optional streaming transport imports it.
+
+#### Remote credentials and recovery
+
+Use `--remote --remote-url wss://your-streaming-endpoint/ --token-file /path/to/token`
+with `inspect-robots-omni run`. Omit `--remote-url` to be prompted. Missing,
+empty or locally expired tokens prompt securely before hardware startup.
+The token is stored with owner-only permissions. Never put tokens on the command line.
+
+During linear remote playback, a missing/expiring token or detected connection failure
+latches the last command. Old queued actions stop advancing; the normal guarded
+control loop and Esc /stop remain active. The client prints a renewal command to run
+in a **second terminal**, avoiding interference with the operator console's input.
+That command hides token input and requires typing `RESUME`. Updating the token
+alone never resumes motion. Resume discards old queued/in-flight results and opens
+a fresh model episode from a new observation; it does not continue old server history.
+If the operator declines, the robot remains held until they stop the run or renew again.
+
+JWT expiry is used only as a conservative local pause hint, five seconds early;
+the server still validates authentication. Opaque-token failures are detected on
+connection/request failure. A silent network stall is detected at the configured
+request timeout; finite playback already holds when its available lookahead ends.
+This is a software target hold, not a physical emergency stop or a guarantee of
+instantaneous mechanical stopping. Keep the hardware stop available.
