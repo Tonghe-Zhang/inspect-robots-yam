@@ -53,3 +53,27 @@ control timer p99 falling from 12.93 ms to 5.52 ms with process transport, and
 maximum gap from 14.70 ms to 5.95 ms (20 requests; not a hardware guarantee).
 Request latency itself was essentially unchanged: 44.52 vs 45.65 ms. This
 removes GIL interference; it does not make the model faster.
+
+## Reproducing the local evaluation settings
+
+Copy `examples/omni-linear.ini` to a local configuration and fill in the three
+camera serials for your rig. Check the CAN channel mapping before running.
+The example retains the evaluation's local server URL, 1280×720 camera inputs,
+three-second home ramp, J3 +20° / J4 −20° on each arm, and both grippers open.
+It leaves the server's sampling and image-preprocessing defaults unchanged.
+
+```bash
+inspect-robots-omni run --config config.ini \
+  --instruction "Classify two types of objects to two containers"
+```
+
+Linear playback is the default: 30 Hz action knots, nominal 200 Hz command
+sampling. Use Enter at the existing readiness gates, and Esc or `/stop` to end.
+The large step budget is effectively operator-ended, not truly unlimited.
+These settings reproduce the client configuration, not identical stochastic
+model outputs. Keep the same server image/checkpoint for comparisons.
+
+Known limitations: `store_frames=false` prevents image files, but core still
+retains images in the in-memory episode record. Long episodes can consume
+substantial RAM. A long fixed-command hold was observed during hardware testing;
+its cause remains unresolved. Neither issue is fixed by this configuration.
